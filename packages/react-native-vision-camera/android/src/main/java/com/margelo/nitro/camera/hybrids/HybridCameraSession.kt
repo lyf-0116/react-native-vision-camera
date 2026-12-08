@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.annotation.UiThread
 import androidx.camera.core.Camera
 import androidx.camera.core.ConcurrentCamera
+import androidx.camera.core.TorchState
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
 import com.facebook.react.bridge.ReactApplicationContext
@@ -16,6 +17,7 @@ import com.margelo.nitro.camera.HybridCameraControllerSpec
 import com.margelo.nitro.camera.HybridCameraSessionSpec
 import com.margelo.nitro.camera.InterruptionReason
 import com.margelo.nitro.camera.ListenerSubscription
+import com.margelo.nitro.camera.extensions.cameraIdOrNull
 import com.margelo.nitro.camera.extensions.getCameraInfo
 import com.margelo.nitro.camera.extensions.mapToArray
 import com.margelo.nitro.camera.public.NativeCameraOutput
@@ -35,6 +37,17 @@ class HybridCameraSession(
   val cameraProvider: ProcessCameraProvider,
 ) : HybridCameraSessionSpec(),
   ActiveCameraSession.LifecycleListener {
+  /**
+   * Camera settings captured before a reconfiguration and re-applied
+   * afterwards, so switching inputs/lenses never silently resets zoom,
+   * exposure bias or the torch. Keyed by the Camera's camera-id.
+   */
+  private data class PreservedCameraState(
+    val zoomRatio: Float,
+    val exposureIndex: Int,
+    val torchEnabled: Boolean,
+  )
+  private var preservedCameraStates = mutableMapOf<String, PreservedCameraState>()
   private val context: ReactApplicationContext
     get() = NitroModules.applicationContext ?: throw Error("No Context!")
   private val lifecycleOwner = CustomLifecycle(context)
@@ -61,6 +74,10 @@ class HybridCameraSession(
       // TODO: Cache previous UseCases and deep-compare their equality - if nothing was re-created after our configure we
       //       could avoid unbindAll() + bindToLifecycle() calls.
       //       I think SessionConfig can be rebound directly for faster switches?
+
+      // Snapshot the camera settings of all currently active cameras
+      // before unbinding, so they can be restored after re-binding.
+      capturePreservedCameraStates()
 
       // 1. Unbind all inputs/outputs
       cameraProvider.unbindAll()
@@ -92,6 +109,7 @@ class HybridCameraSession(
           config.preparedUseCases.forEach { it.notifyAttached() }
           activeSession = ActiveCameraSessionSingle(camera, this)
           applyInitialConfig(camera, connection.initialZoom, connection.initialExposureBias)
+          restorePreservedCameraState(camera)
           val controller = HybridCameraController(camera)
           return@async arrayOf(controller)
         }
@@ -128,6 +146,7 @@ class HybridCameraSession(
           concurrentCamera.cameras.forEachIndexed { i, camera ->
             val connection = connections[i]
             applyInitialConfig(camera, connection.initialZoom, connection.initialExposureBias)
+            restorePreservedCameraState(camera)
           }
           return@async concurrentCamera.cameras.mapToArray { HybridCameraController(it) }
         }
@@ -169,6 +188,46 @@ class HybridCameraSession(
     }
     if (initialExposureBias != null) {
       camera.cameraControl.setExposureCompensationIndex(initialExposureBias.toInt())
+    }
+  }
+
+  @UiThread
+  private fun capturePreservedCameraStates() {
+    val snapshots = mutableMapOf<String, PreservedCameraState>()
+    activeSession?.cameras?.forEach { camera ->
+      val cameraId = camera.cameraInfo.cameraIdOrNull ?: return@forEach
+      val zoomState = camera.cameraInfo.zoomState.value
+      val torchEnabled =
+        camera.cameraInfo.torchState.value == TorchState.ON
+      snapshots[cameraId] =
+        PreservedCameraState(
+          zoomRatio = zoomState?.zoomRatio ?: 1f,
+          exposureIndex = camera.cameraInfo.exposureState.exposureCompensationIndex,
+          torchEnabled = torchEnabled,
+        )
+    }
+    preservedCameraStates = snapshots
+  }
+
+  @UiThread
+  private fun restorePreservedCameraState(camera: Camera) {
+    val cameraId = camera.cameraInfo.cameraIdOrNull ?: return
+    val preserved = preservedCameraStates[cameraId] ?: return
+
+    // Restore zoom, clamped to the newly bound camera's supported range.
+    val zoomState = camera.cameraInfo.zoomState.value
+    if (zoomState != null) {
+      val clamped =
+        preserved.zoomRatio
+          .coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
+      camera.cameraControl.setZoomRatio(clamped)
+    }
+    // Restore exposure compensation.
+    camera.cameraControl.setExposureCompensationIndex(preserved.exposureIndex)
+    // Re-enable the torch so the torch button never stays lit while the
+    // flash is actually off after a reconfiguration.
+    if (preserved.torchEnabled) {
+      camera.cameraControl.enableTorch(true)
     }
   }
 

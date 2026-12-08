@@ -10,6 +10,19 @@ import NitroModules
 
 final class HybridCameraSession: HybridCameraSessionSpec {
   let session: AVCaptureSession
+  /**
+   * Per-device camera settings captured before a reconfiguration and
+   * re-applied afterwards, so switching inputs/lenses never silently
+   * resets zoom, exposure bias or the torch. Keyed by the AVCaptureDevice
+   * instance's unique ID.
+   */
+  private struct PreservedDeviceState {
+    let zoom: Double
+    let exposureBias: Float
+    let torchMode: AVCaptureDevice.TorchMode
+    let torchLevel: Float
+  }
+  private var preservedDeviceStates: [String: PreservedDeviceState] = [:]
   private static let queue: DispatchQueue = DispatchQueue(
     label: "com.margelo.camera.session",
     qos: .userInteractive,
@@ -66,6 +79,10 @@ final class HybridCameraSession: HybridCameraSessionSpec {
         )
       }
 
+      // Snapshot the camera settings of all currently attached devices
+      // before we touch any inputs, so they can be restored below.
+      self.capturePreservedDeviceStates()
+
       // Detach all unwanted preview layers before touching inputs/outputs
       self.detachUnwantedPreviewLayers(connections)
       // Remove all unwanted inputs and add all new inputs
@@ -108,7 +125,62 @@ final class HybridCameraSession: HybridCameraSessionSpec {
 
       // Return CameraControllers per connection to adjust camera settings (focus, etc)
       return try connections.map { connection in
-        return try HybridCameraController(device: connection.input, queue: Self.queue)
+        let controller = try HybridCameraController(
+          device: connection.input,
+          queue: Self.queue)
+        try self.restorePreservedDeviceState(for: connection.input.device)
+        return controller
+      }
+    }
+  }
+
+  // pragma MARK: Preserved Camera State
+  private func capturePreservedDeviceStates() {
+    var snapshots: [String: PreservedDeviceState] = [:]
+    for input in self.session.inputs {
+      guard let deviceInput = input as? AVCaptureDeviceInput else {
+        continue
+      }
+      let device = deviceInput.device
+      snapshots[device.uniqueID] = PreservedDeviceState(
+        zoom: device.videoZoomFactor,
+        exposureBias: device.exposureTargetBias,
+        torchMode: device.torchMode,
+        torchLevel: device.torchLevel)
+    }
+    self.preservedDeviceStates = snapshots
+  }
+
+  private func restorePreservedDeviceState(for device: AVCaptureDevice) throws {
+    guard let preserved = self.preservedDeviceStates[device.uniqueID] else {
+      return
+    }
+
+    try device.lockForConfiguration()
+    defer { device.unlockForConfiguration() }
+
+    // Restore zoom (clamped to the new format's supported range).
+    let clampedZoom = max(
+      min(preserved.zoom, device.maxAvailableVideoZoomFactor),
+      device.minAvailableVideoZoomFactor)
+    device.videoZoomFactor = clampedZoom
+
+    // Restore exposure bias (clamped to the supported range).
+    let clampedExposure = max(
+      min(preserved.exposureBias, device.maxExposureTargetBias),
+      device.minExposureTargetBias)
+    device.setExposureTargetBias(clampedExposure)
+
+    // Restore the torch. A torch can only be active while the device is
+    // running, so a re-configuration that briefly interrupts the device
+    // must not leave the torch button on with the torch actually off.
+    if device.hasTorch && preserved.torchMode == .on {
+      if device.isTorchModeSupported(.on) {
+        if preserved.torchLevel > 0 {
+          try? device.setTorchModeOn(level: preserved.torchLevel)
+        } else {
+          device.torchMode = .on
+        }
       }
     }
   }
@@ -290,13 +362,16 @@ final class HybridCameraSession: HybridCameraSessionSpec {
         // 2.1. It doesn't exist yet - add it to the session..
         let deviceInput = try AVCaptureDeviceInput(device: device)
         self.session.addInputWithNoConnections(deviceInput)
-        // 2.2. Configure the input with initial settings
-        if connection.initialZoom != nil || connection.initialExposureBias != nil {
-          try applyInitialConfig(
-            device: device,
-            initialZoom: connection.initialZoom,
-            initialExposureBias: connection.initialExposureBias)
-        }
+      }
+      // 2.2. Apply the requested initial settings whenever they were
+      //      explicitly passed. Previously this only ran for newly added
+      //      inputs, which silently ignored zoom/exposure changes on a
+      //      device that was already attached to the session.
+      if connection.initialZoom != nil || connection.initialExposureBias != nil {
+        try applyInitialConfig(
+          device: device,
+          initialZoom: connection.initialZoom,
+          initialExposureBias: connection.initialExposureBias)
       }
     }
     // 3. If we need an audio input, add it now

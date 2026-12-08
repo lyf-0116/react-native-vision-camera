@@ -9,11 +9,13 @@ import {
   View,
 } from 'react-native'
 import {
+  type CameraController,
   type Recorder,
   useCameraDeviceExtensions,
   useCameraDevices,
   useDepthOutput,
   useFrameOutput,
+  useLensSwitcher,
   usePhotoOutput,
   useVideoOutput,
 } from 'react-native-vision-camera'
@@ -23,6 +25,7 @@ import { CameraSelectorButton } from '../components/CameraSelectorButton'
 import { CameraView } from '../components/CameraView'
 import { CaptureButton } from '../components/CaptureButton'
 import { FullOverlay } from '../components/FullOverlay'
+import { LensGearSelector } from '../components/LensGearSelector'
 import { Row } from '../components/Row'
 import { useIsActive } from '../hooks/useIsActive'
 import { useSafeAreaPadding } from '../hooks/useSafeAreaPadding'
@@ -42,6 +45,7 @@ export function CameraScreen() {
   const devices = useCameraDevices()
   const defaultDevice = devices[0]
   const [device, setDevice] = useState(defaultDevice)
+  const [controller, setController] = useState<CameraController | undefined>()
 
   useEffect(() => {
     setDevice(defaultDevice)
@@ -158,7 +162,28 @@ export function CameraScreen() {
     )
   }, [extensions])
 
+  const lensSwitcher = useLensSwitcher(device, controller)
+  const onSelectGear = useCallback(
+    async (gear: (typeof lensSwitcher.gears)[number]) => {
+      try {
+        const result = await lensSwitcher.switchToGear(gear)
+        console.log(
+          `Switched to lens "${gear.id}": native=${result.actualNativeZoom} ` +
+            `display=${result.actualDisplayZoom} offset=`,
+          result.centerOffset,
+          `torch=${result.torchMode} exposure=${result.exposureBias}`,
+        )
+      } catch (error) {
+        console.error('Failed to switch lens gear!', error)
+      }
+    },
+    [lensSwitcher],
+  )
+
   const takePhoto = useCallback(async () => {
+    const torchHandle = controller
+      ? await lensSwitcher.switcher?.dimTorchForCapture(device)
+      : undefined
     try {
       console.log(`Capturing Photo...`)
       const start = performance.now()
@@ -176,8 +201,17 @@ export function CameraScreen() {
       navigation.navigate('Photo', { photo: photo })
     } catch (e) {
       console.error(`Failed to take Photo!`, e)
+    } finally {
+      await torchHandle?.restore()
     }
-  }, [navigation, photoOutput, location.currentLocation])
+  }, [
+    navigation,
+    photoOutput,
+    location.currentLocation,
+    lensSwitcher.switcher,
+    controller,
+    device,
+  ])
 
   const preparedRecorder = useRef<Recorder>(undefined)
   const activeRecorder = useRef<Recorder>(undefined)
@@ -238,8 +272,10 @@ export function CameraScreen() {
       <StatusBar barStyle="light-content" />
 
       <CameraView
+        key={device.id}
         isActive={isAppActive && isScreenFocused}
         device={device}
+        onControllerReady={setController}
         outputs={[photoOutput]}
         mirrorMode={device.position === 'front' ? 'on' : 'off'}
         orientationSource="device"
@@ -274,6 +310,14 @@ export function CameraScreen() {
         </Row>
         <View style={styles.flex} />
 
+        <View style={styles.gearRow}>
+          <LensGearSelector
+            gears={lensSwitcher.gears}
+            activeGear={lensSwitcher.activeGear}
+            onSelectGear={onSelectGear}
+          />
+        </View>
+
         <View style={styles.captureButtonRow}>
           <CaptureButton
             takePhoto={takePhoto}
@@ -292,6 +336,10 @@ const styles = StyleSheet.create({
   },
   flex: {
     flex: 1,
+  },
+  gearRow: {
+    alignItems: 'center',
+    marginBottom: 16,
   },
   textContainer: {
     flex: 1,

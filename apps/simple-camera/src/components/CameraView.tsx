@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from 'react'
 import { type GestureResponderEvent, StyleSheet, View } from 'react-native'
 import {
   Camera,
+  type CameraController,
   type CameraRef,
   type CameraViewProps,
 } from 'react-native-vision-camera'
@@ -9,9 +10,16 @@ import {
 type Props = Omit<
   CameraViewProps,
   'ref' | 'style' | 'enableNativeZoomGesture' | 'enableNativeTapToFocusGesture'
->
+> & {
+  onControllerReady?: (controller: CameraController | undefined) => void
+}
 
-export function CameraView({ device, constraints, ...props }: Props) {
+export function CameraView({
+  device,
+  constraints,
+  onControllerReady,
+  ...props
+}: Props) {
   const camera = useRef<CameraRef>(null)
 
   useEffect(() => {
@@ -35,6 +43,10 @@ export function CameraView({ device, constraints, ...props }: Props) {
       )
     }
   }, [device])
+
+  const onConfigured = useCallback(() => {
+    onControllerReady?.(camera.current?.controller)
+  }, [onControllerReady])
 
   const onPress = useCallback(async (event: GestureResponderEvent) => {
     if (camera.current == null) throw new Error(`Camera ref is not yet ready!`)
@@ -67,6 +79,7 @@ export function CameraView({ device, constraints, ...props }: Props) {
         style={styles.camera}
         device={device}
         constraints={constraints}
+        onConfigured={onConfigured}
         onSubjectAreaChanged={() => {
           console.log(`Subject Area Changed! Resetting Focus...`)
           camera.current?.resetFocus()
